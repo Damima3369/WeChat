@@ -1,0 +1,60 @@
+name: Auto Update Package
+
+on:
+  schedule:
+    - cron: "0 */6 * * *" # Проверка каждые 6 часов (из-за тихих перезаливок Tencent)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout local repo
+        uses: actions/checkout@v7.0.0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31.11.0
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Check Upstream AppImage Hash and Update
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_URL_X86=$(grep '# UPDATE_URL_X86' package.nix | grep -oP 'url = "\K[^"]+')
+          CURRENT_HASH_X86=$(grep '# UPDATE_HASH_X86' package.nix | grep -oP 'hash = "\K[^"]+')
+          CURRENT_VERSION=$(grep '# UPDATE_VERSION' package.nix | grep -oP 'version = "\K[^"]+')
+
+          echo "Проверяем актуальный SHA256-хеш для $UPSTREAM_URL_X86..."
+          STORE_PATH_X86=$(nix-prefetch-url "$UPSTREAM_URL_X86" --type sha256)
+          NEW_HASH_X86=$(nix hash to-sri --type sha256 "$STORE_PATH_X86")
+
+          if [ "$NEW_HASH_X86" = "$CURRENT_HASH_X86" ]; then
+            echo "Обновлений нет. Текущий хеш ($CURRENT_VERSION) актуален."
+            exit 0
+          fi
+
+          echo "Хеш изменился: $CURRENT_HASH_X86 -> $NEW_HASH_X86"
+
+          # Пытаемся вытащить версию с официальной страницы, иначе используем дату
+          DETECTED_VERSION=$(curl -sSL "https://linux.weixin.qq.com/" | grep -oP '4\.\d+\.\d+(\.\d+)?' | head -n1 || true)
+          NEW_VERSION="${DETECTED_VERSION:-$(date -u +%Y.%m.%d)}"
+
+          echo "Обновляем package.nix (версия: $NEW_VERSION)..."
+          sed -i "s|version = \".*\"; # UPDATE_VERSION|version = \"$NEW_VERSION\"; # UPDATE_VERSION|" package.nix
+          sed -i "s|hash = \".*\"; # UPDATE_HASH_X86|hash = \"$NEW_HASH_X86\"; # UPDATE_HASH_X86|" package.nix
+
+          if [ "$NEW_VERSION" = "$CURRENT_VERSION" ]; then
+            COMMIT_MSG="chore: update wechat hash ($NEW_VERSION)"
+          else
+            COMMIT_MSG="chore: update wechat to $NEW_VERSION"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41851857+github-actions[bot]@users.noreply.github.com"
+          git add package.nix
+          git commit -m "$COMMIT_MSG"
+          git push
